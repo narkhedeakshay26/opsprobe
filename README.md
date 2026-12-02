@@ -122,11 +122,11 @@ flowchart LR
 | `list_targets` | Everything the agent may touch | – |
 | `prom_query` | PromQL; instant, or a range summarised per series (last/min/max) | max range, max series |
 | `loki_search` | LogQL, newest first | stream selector required, max range, max lines |
-| `http_check` | GET a URL: status, latency, start of body | URL allowlist (globs), timeout |
+| `http_check` | GET a URL: status, latency, start of body | URL allowlist (scheme, host, port and path matched separately), no credentials in URLs, redirects reported but never followed, timeout |
 | `run_check` | Run one named read-only command on one host | host and check allowlists, argument regexes, no shell |
 | `list_runbooks` / `run_runbook` | Run a Markdown runbook's probes in order | every probe goes through the same guards |
 | `request_action` | Ask for a change; returns an approval id | action and host allowlists, argument regexes, reason required |
-| `execute_approved` | Run an approved action | once, before expiry, only if the command still matches exactly |
+| `execute_approved` | Run an approved action | once, before expiry, only if the command and the host's target still match exactly |
 
 Every tool returns plain text written for a model. A refusal says what *is* allowed, so the agent
 can correct itself instead of guessing:
@@ -140,7 +140,8 @@ can correct itself instead of guessing:
 |---|---|
 | Agent runs an arbitrary command | It can't: only named commands from `checks:` exist. Checks that look like changes (`rm`, `sudo`, `restart`, `curl`…) are **refused when the config loads** |
 | Shell injection through arguments | Commands are split into arguments *before* values go in and run **without a shell**. Every value must fully match its regex. Over SSH every argument is quoted |
-| Agent acts on the wrong machine | Hosts are an allowlist. An approval is bound to **one action + one host + the exact command** (SHA-256); any change in between voids it |
+| Agent acts on the wrong machine | Hosts are an allowlist. An approval is bound to **one action + one host + where that host points (executor, address, container, user, port, key file) + the exact command** (SHA-256); repointing the host or changing the command in between voids it |
+| Agent reaches a URL outside the allowlist | URL and pattern are parsed and compared **part by part**: exact scheme, exact port, host where `*` stays inside one DNS label, path where `*` stays inside one segment (a trailing `/*` covers everything below). URLs with `user:pass@` or `..` segments are refused, and **redirects are never followed**: the 3xx status and `Location` are reported instead |
 | Agent approves its own request | There is **no approve tool**. Approval only happens through `opsprobe approve`, run by a person |
 | An approval reused or left lying around | Single use (marked used *before* running), and it expires (15 min by default) |
 | Secrets reach the model | Built-in redaction (private keys, AWS keys, JWTs, bearer tokens, `password=`/`token=`/`api_key=`, URL credentials) plus your own patterns, applied to every output and to the audit log |
@@ -176,6 +177,9 @@ command itself. Run opsprobe where that agent has no shell, or as a different us
    runbooks: runbooks/
    ```
    Use a **dedicated read-only account** on hosts, plus one narrow sudo rule for the approved actions.
+   In `http_check.allow`, `*` in the host matches part of **one** label (`*.internal.example` matches
+   `a.internal.example`, not `a.b.internal.example`); a trailing `/*` allows that path and everything
+   under it; without it the path (and query) must match exactly. See [docs/security.md](docs/security.md#http-allowlist).
 2. **Validate it:** `opsprobe check -c opsprobe.yaml`.
 3. **Try the tools yourself:** `opsprobe call -c opsprobe.yaml list_targets`.
 4. **Write runbooks** for your common incidents ([docs/runbooks.md](docs/runbooks.md)). A runbook is

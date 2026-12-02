@@ -6,9 +6,9 @@ Tools return plain text written for a model: what happened, and on refusal, what
 """
 from __future__ import annotations
 
-import fnmatch
 import getpass
 import json
+import re
 import shlex
 import time
 import urllib.error
@@ -16,7 +16,7 @@ import urllib.parse
 import urllib.request
 from typing import Any, Callable
 
-from .approvals import ApprovalStore, digest
+from .approvals import ApprovalStore, digest, host_target
 from .config import Settings
 from .executors import execute
 from .guard import Audit, Denied, RateLimiter, Redactor, truncate
@@ -31,7 +31,7 @@ TOOL_DOCS = {
     "loki_search": "Search logs with LogQL, newest first. The query must start with a stream selector such as "
                    '{service="checkout"} and can filter, e.g. {job="shop"} |= "ERROR". Time range and line count are capped.',
     "http_check": "GET an allowlisted URL (health endpoints, status pages). Returns status code, latency and the "
-                  "start of the body.",
+                  "start of the body. Redirects are reported (status and Location), never followed.",
     "run_check": "Run one read-only check (see list_targets) on one host, e.g. host=payments check=app_log "
                  "args={\"lines\": \"50\"}. Arguments must match the allowed patterns.",
     "list_runbooks": "List the team's runbooks: step-by-step diagnostic procedures you can run with run_runbook.",
@@ -40,14 +40,70 @@ TOOL_DOCS = {
     "request_action": "Ask a human to approve a change (e.g. restarting a service). Nothing runs now: you get an "
                       "approval id. Tell the user the id and the exact command, and wait for them to approve it.",
     "execute_approved": "Run an action a human has approved (by its approval id). Works once, before it expires, "
-                        "and only if the command and host are exactly what was approved.",
+                        "and only if the command, host and host target are exactly what was approved.",
 }
+
+
+HOST_LABEL = r"[a-z0-9_-]+"   # what '*' may match in a host: part of ONE label, never '.' or '/'
+PATH_PART = r"[^/]*"          # what '*' may match in a path: inside one segment, never '/'
+
+
+def _glob(pattern: str, text: str, star: str) -> bool:
+    """Whole-string glob where '*' matches the regex `star` and everything else is literal."""
+    regex = "".join(star if part == "*" else re.escape(part) for part in re.split(r"(\*)", pattern))
+    return re.fullmatch(regex, text) is not None
+
+
+def _port(parts: urllib.parse.SplitResult) -> int:
+    return parts.port or (443 if parts.scheme == "https" else 80)
+
+
+def url_allowed(url: str, pattern: str) -> bool:
+    """Match a URL against one http_check.allow pattern, component by component:
+
+    - scheme: exact;
+    - host: exact, or a glob where '*' stays inside ONE label ('*.internal.example' matches
+      'a.internal.example', not 'a.b.internal.example' and not 'evil.example/x.internal.example');
+    - port: exact (the scheme's default if omitted);
+    - path: a trailing '/*' means "this path and anything under it" (query strings included);
+      '*' anywhere else stays inside one path segment. Without a trailing '/*' the query must
+      match the pattern's query exactly.
+    URLs with credentials (user:pass@) or '.'/'..' path segments never match.
+    """
+    try:
+        u, p = urllib.parse.urlsplit(url), urllib.parse.urlsplit(pattern)
+        if u.username is not None or u.password is not None or not u.hostname or not p.hostname:
+            return False
+        if u.scheme.lower() != p.scheme.lower() or _port(u) != _port(p):
+            return False
+    except ValueError:  # malformed port, bad IPv6 literal...
+        return False
+    if not _glob(p.hostname, u.hostname, HOST_LABEL):
+        return False
+    path = u.path or "/"
+    if any(seg in (".", "..") for seg in urllib.parse.unquote(path).split("/")):
+        return False
+    if p.path.endswith("/*"):
+        prefix = p.path[:-2]
+        # the prefix itself, or the prefix followed by '/' and anything
+        return _glob(prefix, path, PATH_PART) or any(_glob(prefix, path[:i], PATH_PART) for i, ch in enumerate(path) if ch == "/")
+    return _glob(p.path or "/", path, PATH_PART) and u.query == p.query
 
 
 def _fmt_labels(metric: dict) -> str:
     name = metric.get("__name__", "")
     rest = ", ".join(f'{k}="{v}"' for k, v in sorted(metric.items()) if k != "__name__")
     return f"{name}{{{rest}}}" if rest or not name else name
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse to follow redirects: an allowlisted URL must not bounce the check to another host."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ARG002
+        return None  # urllib then raises HTTPError with the 3xx status and its headers
+
+
+_http = urllib.request.build_opener(_NoRedirect)
 
 
 def _num(value: Any) -> str:
@@ -207,20 +263,27 @@ class Toolbox:
     # ---- http ------------------------------------------------------------------------------
     def http_check(self, url: str) -> str:
         def go() -> str:
-            scheme = urllib.parse.urlsplit(url).scheme
-            if scheme not in ("http", "https"):
+            parts = urllib.parse.urlsplit(url)
+            if parts.scheme not in ("http", "https"):
                 raise Denied("only http and https URLs")
-            if not any(fnmatch.fnmatchcase(url, pattern) for pattern in self.s.http_allow):
+            if "@" in parts.netloc:
+                raise Denied("URLs with credentials (user:pass@host) are not allowed")
+            if not any(url_allowed(url, pattern) for pattern in self.s.http_allow):
                 raise Denied(f"{url} is not allowlisted. Allowed: {', '.join(self.s.http_allow) or 'nothing'}")
             started = time.monotonic()
             req = urllib.request.Request(url, headers={"User-Agent": "opsprobe"})
+            location = None
             try:
-                with urllib.request.urlopen(req, timeout=self.s.http_timeout) as resp:
+                with _http.open(req, timeout=self.s.http_timeout) as resp:
                     status, body, ctype = resp.status, resp.read(2000), resp.headers.get("Content-Type", "")
             except urllib.error.HTTPError as exc:
                 status, body, ctype = exc.code, exc.read(2000), exc.headers.get("Content-Type", "")
+                location = exc.headers.get("Location") if 300 <= exc.code < 400 else None
             ms = int((time.monotonic() - started) * 1000)
-            return f"HTTP {status} in {ms} ms ({ctype or 'no content type'})\n{body.decode('utf-8', 'replace')[:500]}"
+            head = f"HTTP {status} in {ms} ms ({ctype or 'no content type'})"
+            if location:
+                head += f"\nredirect to {location} (not followed: call http_check on it if it is allowlisted)"
+            return f"{head}\n{body.decode('utf-8', 'replace')[:500]}"
         return self._guarded("http_check", {"url": url}, go, target=url)
 
     # ---- host checks -----------------------------------------------------------------------
@@ -309,13 +372,13 @@ class Toolbox:
             spec = self.s.actions.get(action)
             if spec is None:
                 raise Denied(f"no action {action!r}. Actions: {', '.join(self.s.actions) or 'none'}")
-            self._host(host)
+            h = self._host(host)
             if host not in spec.hosts:
                 raise Denied(f"action {action} may only run on: {', '.join(spec.hosts)}")
             if not reason.strip():
                 raise Denied("give a reason: the person approving needs to know why")
             argv = spec.command.render(args, self.s.arg_patterns)
-            req = self.approvals.create(action, host, args, argv, reason.strip())
+            req = self.approvals.create(action, host, args, argv, reason.strip(), host_target(h))
             extra["approval_id"] = req.id
             return (f"PENDING APPROVAL {req.id}\n"
                     f"  action:  {action}\n  host:    {host}\n  command: {shlex.join(argv)}\n  reason:  {req.reason}\n"
@@ -343,12 +406,16 @@ class Toolbox:
             spec = self.s.actions.get(req.action)
             if spec is None or req.host not in spec.hosts:
                 raise Denied("the action or its allowed hosts changed since approval; request it again")
+            h = self.s.hosts.get(req.host)
+            if h is None:
+                raise Denied("the host changed since approval; request it again")
             argv = spec.command.render(req.args, self.s.arg_patterns)
-            if digest(req.action, req.host, argv) != req.digest:
-                raise Denied("the command no longer matches what was approved (config changed); request it again")
+            if digest(req.action, req.host, argv, host_target(h)) != req.digest:
+                raise Denied("the command no longer matches what was approved (config or host target changed); "
+                             "request it again")
             req.status = "used"
             self.approvals.update(req)  # mark used BEFORE running: an approval can never run twice
-            rc, out = execute(self.s.hosts[req.host], argv, self.s.timeout)
+            rc, out = execute(h, argv, self.s.timeout)
             req.result = f"exit {rc}"
             self.approvals.update(req)
             return f"$ {shlex.join(argv)}   (host {req.host}, exit {rc}, approved by {req.decided_by})\n{out}"

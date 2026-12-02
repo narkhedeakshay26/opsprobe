@@ -1,3 +1,4 @@
+import dataclasses
 import datetime as dt
 
 import pytest
@@ -32,6 +33,12 @@ def test_loki_requires_selector_and_redacts(box):
 def test_http_check_reports_status_and_body(box, stub_url):
     out = box.http_check(stub_url + "/health")
     assert out.startswith("HTTP 503") and "degraded" in out
+
+
+def test_http_check_reports_redirect_without_following(box, stub_url):
+    out = box.http_check(stub_url + "/redirect")
+    assert out.startswith("HTTP 302") and f"redirect to {stub_url}/health (not followed" in out
+    assert "HTTP 503" not in out and "degraded" not in out
 
 
 def test_runbook_runs_probes_with_params(box):
@@ -80,6 +87,17 @@ def test_approval_refusals(box, tmp_path):
     box.approvals.update(req)
     assert "no longer matches" in box.execute_approved(tampered_id)
     assert not (tmp_path / "flag-d").exists()
+
+
+@pytest.mark.parametrize("change", [{"address": "10.9.9.9"}, {"executor": "docker", "container": "other"},
+                                    {"user": "root"}, {"port": 2222}, {"key_file": "/tmp/other-key"}])
+def test_approval_is_bound_to_host_target(box, tmp_path, change):
+    flag = tmp_path / "flag-t"
+    approval_id = box.request_action("touch", "box", {"path": str(flag)}, "x").split()[2]
+    box.decide(approval_id, True, "tester")
+    box.s.hosts["box"] = dataclasses.replace(box.s.hosts["box"], **change)  # host repointed after approval
+    assert box.execute_approved(approval_id).startswith("DENIED: the command no longer matches what was approved")
+    assert not flag.exists() and box.approvals.get(approval_id).status == "approved"
 
 
 def test_cli_call_and_approve(config, capsys, tmp_path):

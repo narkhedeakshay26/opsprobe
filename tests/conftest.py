@@ -12,7 +12,7 @@ sys.path.insert(0, str(ROOT))
 
 
 class Stub(BaseHTTPRequestHandler):
-    """Fake Prometheus, Loki and a health endpoint."""
+    """Fake Prometheus, Loki, a health endpoint and a redirect."""
 
     def do_GET(self):  # noqa: N802
         url = urlsplit(self.path)
@@ -27,6 +27,11 @@ class Stub(BaseHTTPRequestHandler):
             body = {"status": "success", "data": {"resultType": "streams", "result": [
                 {"stream": {"service": "payments"}, "values": [["1700000000000000000", "level=ERROR pool exhausted token=abc123"],
                                                                ["1700000001000000000", "level=INFO ok"]]}]}}
+        elif url.path == "/redirect":
+            self.send_response(302)
+            self.send_header("Location", f"http://{self.headers['Host']}/health")
+            self.end_headers()
+            return
         elif url.path == "/health":
             self.send_response(503)
             self.end_headers()

@@ -6,6 +6,7 @@ from opsprobe.config import ConfigError, load
 from opsprobe.executors import full_argv
 from opsprobe.config import Host
 from opsprobe.guard import Denied, RateLimiter, Redactor, truncate
+from opsprobe.tools import url_allowed
 
 
 @pytest.mark.parametrize("raw,leak", [
@@ -90,3 +91,45 @@ def test_every_call_is_audited(box):
     records = box.audit.tail(10)
     assert [r["outcome"] for r in records][-2:] == ["ok", "denied"]
     assert {"ts", "tool", "target", "args", "ms", "chars"} <= set(records[-1])
+
+
+@pytest.mark.parametrize("url,pattern,ok", [
+    # legit
+    ("https://a.internal.example/health", "https://*.internal.example/health", True),
+    ("https://A.Internal.Example/health", "https://*.internal.example/health", True),
+    ("http://localhost:8082/health", "http://localhost:8082/*", True),
+    ("http://localhost:8082/", "http://localhost:8082/*", True),
+    ("http://localhost:8082", "http://localhost:8082/*", True),
+    ("http://localhost:8082/api/v1/status?x=1", "http://localhost:8082/*", True),
+    ("http://localhost:8081/api", "http://localhost:8081/api/*", True),
+    ("http://localhost:8081/api/x/y", "http://localhost:8081/api/*", True),
+    ("https://web-1.internal.example/v2/health", "https://web-*.internal.example/*/health", True),
+    # fnmatch bypasses: '*' crossing '/' or '.' in the host
+    ("https://evil.example/x.internal.example/health", "https://*.internal.example/health", False),
+    ("https://a.b.internal.example/health", "https://*.internal.example/health", False),
+    ("https://internal.example/health", "https://*.internal.example/health", False),
+    ("https://evil.example/?.internal.example/health", "https://*.internal.example/health", False),
+    ("https://a.internal.example.evil.example/health", "https://*.internal.example/health", False),
+    # scheme, port, path, query
+    ("http://a.internal.example/health", "https://*.internal.example/health", False),
+    ("https://a.internal.example:8443/health", "https://*.internal.example/health", False),
+    ("http://localhost:9999/health", "http://localhost:8082/*", False),
+    ("https://a.internal.example/health/x", "https://*.internal.example/health", False),
+    ("https://a.internal.example/health?debug=1", "https://*.internal.example/health", False),
+    ("http://localhost:8081/apix", "http://localhost:8081/api/*", False),
+    ("http://localhost:8081/api/../admin", "http://localhost:8081/api/*", False),
+    ("http://localhost:8081/api/%2e%2e/admin", "http://localhost:8081/api/*", False),
+    ("https://a.internal.example/x/y/health", "https://*.internal.example/*/health", False),
+    # credentials
+    ("http://user:pass@localhost:8082/health", "http://localhost:8082/*", False),
+    ("http://localhost:8082@evil.example/health", "http://localhost:8082/*", False),
+])
+def test_url_allowlist_matches_by_component(url, pattern, ok):
+    assert url_allowed(url, pattern) is ok
+
+
+def test_http_check_refuses_bypasses_and_userinfo(box):
+    box.s.http_allow = ["https://*.internal.example/health"]
+    assert box.http_check("https://evil.example/x.internal.example/health").startswith("DENIED: https://evil.example")
+    assert box.http_check("https://a.b.internal.example/health").startswith("DENIED")
+    assert box.http_check("https://user:pw@a.internal.example/health").startswith("DENIED: URLs with credentials")
